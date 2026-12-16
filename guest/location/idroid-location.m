@@ -31,6 +31,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include "host-fix.h"
 
 // CoreLocation's private simulation interface (iOS 9 to 27): see the runtime headers of
 // CLSimulationManager.
@@ -52,7 +53,6 @@
 @end
 
 static const char kEnabledMark[] = "/private/var/db/idroid-location-enabled";
-static const int64_t kMaxFirstAgeMs = 2 * 60 * 1000;
 
 // kernel/bsd_sysctl.cpp's net.idroid.location.
 struct __attribute__((packed)) Fix {
@@ -113,21 +113,20 @@ static CLLocation* location_of(const struct Value* v) {
 // Only the main thread changes the simulation. A disconnect can arrive even when
 // the host has no new fix and the reader is asleep in ikernel.
 static CLSimulationManager* simulation;
-static uint32_t sent;
+static struct HostFixState host;
 static BOOL receiver;
 static NSTimer* resume_timer;
 
 static void send_fix(const struct Value* v, BOOL resuming) {
-  if (receiver || resume_timer || !v->generation) return;
-  // The disconnect timer can read a newer fix while a previous one is queued.
-  if (sent && (int32_t)(v->generation - sent) < 0) return;
-  if (!resuming && v->generation == sent) return;
-  if (!sent) {
-    if (v->age_ms > kMaxFirstAgeMs) {
+  BOOL first = !host.sent;
+  struct HostFixAction action = host_fix(&host, v->generation, v->age_ms, receiver || resume_timer, resuming);
+  if (action.initialize) enable_once();
+  if (!action.simulate) {
+    if (first && v->generation && v->age_ms > kMaxFirstAgeMs)
       NSLog(@"idroid-location: the host's fix is %lld s old: waiting for a newer one", (long long)(v->age_ms / 1000));
-      return;
-    }
-    enable_once();
+    return;
+  }
+  if (first) {
     [simulation stopLocationSimulation];
     NSLog(@"idroid-location: the first fix (accuracy %.0f m): simulating it", v->fix.horizontal_accuracy);
   }
@@ -135,7 +134,6 @@ static void send_fix(const struct Value* v, BOOL resuming) {
   [simulation appendSimulatedLocation:location_of(v)];
   [simulation flush];
   [simulation startLocationSimulation];
-  sent = v->generation;
 }
 
 static void update_receivers(NSArray<EAAccessory*>* accessories) {
@@ -149,7 +147,7 @@ static void update_receivers(NSArray<EAAccessory*>* accessories) {
   if (receiver == present) return;
   receiver = present;
   if (present) {
-    BOOL simulating = sent && !resume_timer;
+    BOOL simulating = host.sent && !resume_timer;
     [resume_timer invalidate];
     resume_timer = nil;
     if (simulating) {
